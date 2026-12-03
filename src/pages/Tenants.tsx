@@ -98,6 +98,7 @@ export const Tenants: React.FC<{ permissions?: Partial<CloudAdminPermissions> | 
     const [reconciliationDrafts, setReconciliationDrafts] = useState<Record<string, ReconciliationDraft>>({});
     const [reconciliationSubmittingKey, setReconciliationSubmittingKey] = useState<string | null>(null);
     const [bindSubmittingKey, setBindSubmittingKey] = useState<string | null>(null);
+    const [bulkReconcileRunning, setBulkReconcileRunning] = useState(false);
     const [posLicenseSeats, setPosLicenseSeats] = useState<TenantPosLicenseSeats | null>(null);
     const [fiscalReadinessByTerminal, setFiscalReadinessByTerminal] = useState<Record<string, TerminalFiscalReadiness>>({});
     const [fiscalReadinessLoadingKey, setFiscalReadinessLoadingKey] = useState<string | null>(null);
@@ -1177,7 +1178,7 @@ export const Tenants: React.FC<{ permissions?: Partial<CloudAdminPermissions> | 
                 ? `${preview.target.terminal_name || preview.target.erp_terminal_uuid} · sucursal ${preview.target.store_name || preview.target.erp_store_id}`
                 : 'N/D';
             const confirmado = window.confirm(
-                `Vincular esta terminal\n\n`
+                `Conciliar esta caja\n\n`
                 + `Destino: ${destino}\n`
                 + `UUID ERP: ${preview.target?.erp_terminal_uuid || 'N/D'}\n`
                 + `Sucursal: ${preview.target?.erp_store_id || 'N/D'}\n`
@@ -1205,6 +1206,80 @@ export const Tenants: React.FC<{ permissions?: Partial<CloudAdminPermissions> | 
             }
         } finally {
             setBindSubmittingKey(null);
+        }
+    };
+
+    /**
+     * Conciliación masiva: el servidor resuelve cada caja contra el ERP.
+     * No pide UUID, sucursal ni device: un dry-run por caja, una confirmación
+     * y ejecución secuencial.
+     */
+    const handleReconcileAllTerminals = async () => {
+        if (!selectedTenantForTerminals) return;
+        const candidates = tenantTerminals.filter((terminal) => Boolean(terminal.registry?.id));
+        if (!candidates.length) {
+            alert('No hay cajas con registro de sincronización para conciliar.');
+            return;
+        }
+        setBulkReconcileRunning(true);
+        try {
+            const plans: Array<{
+                terminal: TenantTerminalSnapshot;
+                target: NonNullable<BindTerminalResult['target']>;
+                deviceId: string | null;
+            }> = [];
+            const skipped: string[] = [];
+            for (const terminal of candidates) {
+                try {
+                    const preview = await tenantService.bindTerminalIdentity({
+                        tenantId: selectedTenantForTerminals.id,
+                        sourceRegistryId: terminal.registry!.id,
+                        deviceId: null,
+                        confirm: false,
+                    });
+                    if (preview.status === 'already_bound') {
+                        skipped.push(`${terminal.name}: ya estaba conciliada`);
+                        continue;
+                    }
+                    if (preview.status !== 'dry_run' || !preview.target) {
+                        skipped.push(`${terminal.name}: ${preview.message || 'sin destino ERP'}`);
+                        continue;
+                    }
+                    plans.push({ terminal, target: preview.target, deviceId: preview.device_id || null });
+                } catch (error) {
+                    skipped.push(`${terminal.name}: ${getErrorMessage(error)}`);
+                }
+            }
+            if (!plans.length) {
+                alert(`No hay cajas pendientes de conciliar.\n\n${skipped.join('\n')}`);
+                return;
+            }
+            const detalle = plans
+                .map(({ terminal, target, deviceId }) => `· ${terminal.name} → ${target.terminal_name || target.erp_terminal_uuid} (${target.erp_terminal_uuid}) · device ${deviceId || 'N/D'}`)
+                .join('\n');
+            const confirmed = window.confirm(
+                `Conciliar ${plans.length} caja(s) con el ERP\n\n${detalle}\n\n`
+                + 'Se autoriza el device que reporta cada POS y se libera el anterior. ¿Continuar?',
+            );
+            if (!confirmed) return;
+            const results: string[] = [];
+            for (const plan of plans) {
+                try {
+                    const done = await tenantService.bindTerminalIdentity({
+                        tenantId: selectedTenantForTerminals.id,
+                        sourceRegistryId: plan.terminal.registry!.id,
+                        deviceId: plan.deviceId,
+                        confirm: true,
+                    });
+                    results.push(`✔ ${plan.terminal.name}: ${done.status === 'already_bound' ? 'ya estaba' : 'conciliada'}`);
+                } catch (error) {
+                    results.push(`✖ ${plan.terminal.name}: ${getErrorMessage(error)}`);
+                }
+            }
+            alert(`Conciliación terminada\n\n${results.join('\n')}${skipped.length ? `\n\nOmitidas:\n${skipped.join('\n')}` : ''}`);
+            await refreshTerminalModalData();
+        } finally {
+            setBulkReconcileRunning(false);
         }
     };
 
@@ -2599,9 +2674,21 @@ export const Tenants: React.FC<{ permissions?: Partial<CloudAdminPermissions> | 
                                 </p>
                                 <p className="text-xs text-slate-400 font-mono mt-1">{selectedTenantForTerminals.id}</p>
                             </div>
-                            <button type="button" onClick={closeTerminalModal} className="text-slate-400 hover:text-slate-700 transition-colors">
-                                <X size={20} />
-                            </button>
+                            <div className="flex items-center gap-3">
+                                <button
+                                    type="button"
+                                    onClick={() => void handleReconcileAllTerminals()}
+                                    disabled={bulkReconcileRunning || !tenantTerminals.some((terminal) => Boolean(terminal.registry?.id))}
+                                    title="Resuelve y vincula todas las cajas contra el ERP sin pedir UUID ni sucursal"
+                                    className="inline-flex items-center gap-2 rounded-xl bg-violet-600 px-4 py-2 text-sm font-bold text-white shadow-sm transition-colors hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    {bulkReconcileRunning ? <Loader2 size={16} className="animate-spin" /> : <Link2 size={16} />}
+                                    Conciliar cajas
+                                </button>
+                                <button type="button" onClick={closeTerminalModal} className="text-slate-400 hover:text-slate-700 transition-colors">
+                                    <X size={20} />
+                                </button>
+                            </div>
                         </div>
 
                         <div className="p-6 overflow-y-auto space-y-6">
@@ -3064,9 +3151,9 @@ export const Tenants: React.FC<{ permissions?: Partial<CloudAdminPermissions> | 
                                                                     className="inline-flex items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2 text-sm font-bold text-white shadow-sm transition-colors hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50"
                                                                 >
                                                                     {bindSubmittingKey === terminalKey ? <Loader2 size={16} className="animate-spin" /> : <Link2 size={16} />}
-                                                                    Vincular esta terminal
+                                                                    Conciliar esta caja
                                                                 </button>
-                                                                <details className="w-full rounded-xl border border-slate-200 bg-white/70 px-3 py-2 text-sm sm:w-auto">
+                                                                <details hidden={!isAdvancedOpen} className="w-full rounded-xl border border-slate-200 bg-white/70 px-3 py-2 text-sm sm:w-auto">
                                                                     <summary className="cursor-pointer font-bold text-slate-600">Opciones avanzadas</summary>
                                                                 {isAdvancedOpen ? (<>
                                                                 {posOnlyProvisioningBlocked ? (
@@ -3142,7 +3229,7 @@ export const Tenants: React.FC<{ permissions?: Partial<CloudAdminPermissions> | 
                                                                 {identity.mismatchWarning}
                                                             </div>
                                                         ) : null}
-                                                        {identity.reconciliationWarning ? (
+                                                        {isAdvancedOpen && identity.reconciliationWarning ? (
                                                             <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-3 py-3 text-sm text-amber-900">
                                                                 <p className="font-bold">{identity.reconciliationWarning}</p>
                                                                 <p className="mt-1">{CANONICAL_ERP_IDENTITY_REQUIRED_MESSAGE}</p>
